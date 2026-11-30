@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       ksu_type:
-        description: 'KernelSU分支(BakaSU/SukiSU Ultra/KernelSU Next/KSU(原版)/无内置KSU,默认BakaSU)'
+        description: 'KernelSU分支(BakaSU/SukiSU Ultra/KernelSU Next/FinaSU/KSU(原版)/无内置KSU,默认BakaSU)'
         required: true
         type: choice
         default: 'bakasu'
@@ -20,6 +20,7 @@ on:
           - 'bakasu'
           - 'sukisu'
           - 'ksunext'
+          - 'finasu'
           - 'ksu'
           - 'none'
       susfs_enable:
@@ -27,6 +28,21 @@ on:
         required: true
         type: boolean
         default: 'true'
+      finasu_ref:
+        description: 'FinaSU分支/标签/提交(仅ksu_type=finasu生效; 留空跟随上游默认分支最新提交)'
+        required: false
+        type: string
+        default: ''
+      finasu_cert_size:
+        description: 'FinaSU管理器签名证书DER字节长度(仅finasu生效,如0x033b; 留空自动从官方最新Release APK提取)'
+        required: false
+        type: string
+        default: ''
+      finasu_cert_hash:
+        description: 'FinaSU管理器签名证书SHA-256(小写hex,仅finasu生效; 留空自动从官方最新Release APK提取)'
+        required: false
+        type: string
+        default: ''
       kpm_enable:
         description: '是否开启kpm(使用KpatchNext独立实现kpm(支持任意KSU/面具环境); 不需要可保持默认关闭)'
         required: true
@@ -275,6 +291,52 @@ jobs:
             cd ../common/drivers/kernelsu
             wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/apk_sign.patch
             patch -p2 -N -F 3 < apk_sign.patch || true
+          elif [[ ${{ github.event.inputs.ksu_type }} == "finasu" ]]; then
+            echo "正在配置 FinaSU (LyraVoid/FinaSU)..."
+            # FinaSU 强制使用 SUSFS Inline 后端（Kbuild 对该后端有硬性
+            # $(error) 校验，且无 50 号补丁入口时无法编译），关闭 susfs 的
+            # 组合没有任何意义，提前显式拒绝而不是让编译阶段报晦涩错误。
+            if [[ "${{ github.event.inputs.susfs_enable }}" != "true" ]]; then
+              echo "::error::FinaSU 依赖 SUSFS Inline 后端，必须同时开启 susfs_enable"
+              exit 1
+            fi
+            # FinaSU 的 kernel/setup.sh 会 clone 仓库并自动完成 in-tree 接线
+            # （drivers/kernelsu 软链 + drivers/Makefile + drivers/Kconfig）。
+            # 这里先在独立目录 clone 以便用本地 git 精确计算版本号，再通过
+            # FINASU_DIR 把该检出喂给 setup.sh（避免 setup.sh 二次 clone）。
+            FINASU_REF="${{ github.event.inputs.finasu_ref }}"
+            if [[ -z "$FINASU_REF" ]]; then
+              FINASU_REF=$(git ls-remote --symref https://github.com/LyraVoid/FinaSU.git HEAD 2>/dev/null \
+                | sed -n 's#^ref: refs/heads/\(.*\)[[:space:]].*HEAD$#\1#p' | head -n1 || true)
+              FINASU_REF=${FINASU_REF:-master}
+              echo "未指定 FinaSU 版本，跟随上游默认分支：$FINASU_REF"
+            else
+              echo "使用指定的 FinaSU 版本：$FINASU_REF"
+            fi
+            git clone --filter=blob:none https://github.com/LyraVoid/FinaSU.git FinaSU
+            git -C FinaSU checkout "$FINASU_REF"
+            FINASU_SHA=$(git -C FinaSU rev-parse HEAD)
+            FINASU_COMMITS=$(git -C FinaSU rev-list --count HEAD)
+            echo "FinaSU 提交：$FINASU_SHA（提交数 $FINASU_COMMITS）"
+            FINASU_DIR="$PWD/FinaSU" bash FinaSU/kernel/setup.sh
+            # setup.sh 在缺少 drivers/ 时才会退出；再确认接线确实完成
+            if [[ ! -L ./common/drivers/kernelsu ]] || \
+               ! grep -q 'kernelsu' ./common/drivers/Makefile || \
+               ! grep -q 'drivers/kernelsu/Kconfig' ./common/drivers/Kconfig; then
+              echo "::error::FinaSU in-tree 接线失败（drivers/kernelsu 软链或 Makefile/Kconfig 未更新）"
+              exit 1
+            fi
+            # FinaSU 的 SUSFS Inline 后端要求内核侧 50 号补丁提供
+            # ksu_handle_* 直接入口，否则 Kbuild 的 check_susfs_inline.sh
+            # 会 $(error) 终止编译。此处前置确认所选提交带该后端。
+            if ! grep -qE '^[[:space:]]*config KSU_HOOK_SUSFS_INLINE' FinaSU/kernel/Kconfig; then
+              echo "::error::所选 FinaSU 提交缺少 KSU_HOOK_SUSFS_INLINE（上游结构可能已变化）"
+              exit 1
+            fi
+            # FinaSU Kbuild 以 30000 + git 提交数 计算版本，与管理器 versionCode 同源
+            KSU_VERSION=$(expr "$FINASU_COMMITS" + 30000)
+            echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
+            echo "ksuver=$KSU_VERSION" >> $GITHUB_OUTPUT
           elif [[ ${{ github.event.inputs.ksu_type }} == "ksu" ]]; then
             echo "正在配置原版 KernelSU (tiann/KernelSU)..."
             curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/refs/heads/main/kernel/setup.sh" | bash -s main
@@ -311,6 +373,27 @@ jobs:
             cd ./KernelSU
             patch -p1 -F 3 < 10_enable_susfs_for_ksu.patch || true
           fi
+          if [[ ${{ github.event.inputs.ksu_type }} == "finasu" ]]; then
+            # FinaSU 明确要求「不得」套用驱动侧 10 号补丁：其 Kconfig/Kbuild/
+            # hooks 已内置等价实现，强套必然 reject 并污染构建文件。
+            # 驱动侧只需 defconfig 打开 CONFIG_KSU_SUSFS，内核侧 50 号补丁
+            # 已在上方应用。这里改为校验 50 号补丁真的落地了 Inline 后端
+            # 所需的直接入口点，缺失则提前给出可读错误而非让 Kbuild 失败。
+            echo "FinaSU 使用内置 SUSFS 集成，跳过驱动侧 10_enable_susfs_for_ksu.patch"
+            if [[ ! -f ./susfs4ksu/kernel_patches/50_add_susfs_in_gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch ]]; then
+              echo "::error::未找到内核侧 SUSFS 补丁，FinaSU Inline 后端无法编译"
+              exit 1
+            fi
+            if [[ -x ./FinaSU/kernel/tools/check_susfs_inline.sh ]]; then
+              echo "正在校验 SUSFS Inline 入口点（check_susfs_inline.sh）..."
+              if ! ( cd ./common && bash ../FinaSU/kernel/tools/check_susfs_inline.sh "$PWD" ); then
+                echo "::error::SUSFS Inline 入口点校验失败：FinaSU 的 Inline 后端需要 50 号补丁提供 ksu_handle_* 直接调用点"
+                exit 1
+              fi
+            else
+              echo "::warning::未找到 check_susfs_inline.sh，跳过入口点预校验（将由 Kbuild 自行校验）"
+            fi
+          fi
           
       - name: 应用lz4 1.10.0 & zstd 1.5.7补丁
         if: inputs.lz4_enable
@@ -344,22 +427,145 @@ jobs:
         if: inputs.susfs_enable
         run: |
           cd kernel_workspace
-          echo "CONFIG_KSU_SUSFS=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_SUS_PATH=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_SUS_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_SUS_KSTAT=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_TRY_UMOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_SPOOF_UNAME=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_ENABLE_LOG=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y" >> ./common/arch/arm64/configs/gki_defconfig
-          echo "CONFIG_KSU_SUSFS_SUS_MAP=y" >> ./common/arch/arm64/configs/gki_defconfig
+          DEFCONFIG_FILE=./common/arch/arm64/configs/gki_defconfig
+          if [[ ${{ github.event.inputs.ksu_type }} == "finasu" ]]; then
+            # FinaSU 的 kernel/Kconfig 只定义了下列子选项。其余分支（BakaSU/
+            # SukiSU/KSU）使用的 HAS_MAGIC_MOUNT / AUTO_ADD_SUS_* / TRY_UMOUNT
+            # 等符号在 FinaSU 中并不存在（写入后会被 kbuild 静默丢弃），
+            # 故按 FinaSU 的真实选项集输出，避免日志与实际配置不一致。
+            echo "CONFIG_KSU_SUSFS=y" >> "$DEFCONFIG_FILE"
+            echo "CONFIG_KSU_SUSFS_SUS_PATH=y" >> "$DEFCONFIG_FILE"
+            echo "CONFIG_KSU_SUSFS_SUS_MOUNT=y" >> "$DEFCONFIG_FILE"
+            echo "CONFIG_KSU_SUSFS_SUS_KSTAT=y" >> "$DEFCONFIG_FILE"
+            echo "CONFIG_KSU_SUSFS_SPOOF_UNAME=y" >> "$DEFCONFIG_FILE"
+            echo "CONFIG_KSU_SUSFS_ENABLE_LOG=y" >> "$DEFCONFIG_FILE"
+            echo "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y" >> "$DEFCONFIG_FILE"
+            echo "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y" >> "$DEFCONFIG_FILE"
+            echo "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y" >> "$DEFCONFIG_FILE"
+            echo "CONFIG_KSU_SUSFS_SUS_MAP=y" >> "$DEFCONFIG_FILE"
+            # SUSFS v2.4.0 的 ioprio/priority 钩子无条件引用这两个 helper，
+            # 关闭该项会因 -Werror=unused-function 导致 fs/susfs.o 编译失败
+            echo "CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y" >> "$DEFCONFIG_FILE"
+            # 启用 SUSFS Inline 直接入口后端（FinaSU 必选，依赖 50 号补丁）
+            echo "CONFIG_KSU_HOOK_SUSFS_INLINE=y" >> "$DEFCONFIG_FILE"
+          else
+            echo "CONFIG_KSU_SUSFS=y" >> "$DEFCONFIG_FILE"
+            echo "CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y" >> "$DEFCONFIG_FILE"
+            echo "CONFIG_KSU_SUSFS_SUS_PATH=y" >> "$DEFCONFIG_FILE"
+            echo "CONFIG_KSU_SUSFS_SUS_MOUNT=y" >> "$DEFCONFIG_FILE"
+            echo "CONFIG_KSU_SUSFS_AUTO_ADD_SUS_KSU_DEFAULT_MOUNT=y" >> "$DEFCONFIG_FILE"
+            echo "CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y" >> "$DEFCONFIG_FILE"
+            echo "CONFIG_KSU_SUSFS_SUS_KSTAT=y" >> "$DEFCONFIG_FILE"
+            echo "CONFIG_KSU_SUSFS_TRY_UMOUNT=y" >> "$DEFCONFIG_FILE"
+            echo "CONFIG_KSU_SUSFS_AUTO_ADD_TRY_UMOUNT_FOR_BIND_MOUNT=y" >> "$DEFCONFIG_FILE"
+            echo "CONFIG_KSU_SUSFS_SPOOF_UNAME=y" >> "$DEFCONFIG_FILE"
+            echo "CONFIG_KSU_SUSFS_ENABLE_LOG=y" >> "$DEFCONFIG_FILE"
+            echo "CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y" >> "$DEFCONFIG_FILE"
+            echo "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y" >> "$DEFCONFIG_FILE"
+            echo "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y" >> "$DEFCONFIG_FILE"
+            echo "CONFIG_KSU_SUSFS_SUS_MAP=y" >> "$DEFCONFIG_FILE"
+          fi
           
+      - name: 注入 FinaSU 管理器签名证书
+        if: inputs.ksu_type == 'finasu'
+        env:
+          INPUT_CERT_SIZE: ${{ github.event.inputs.finasu_cert_size }}
+          INPUT_CERT_HASH: ${{ github.event.inputs.finasu_cert_hash }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # FinaSU 内核在编译期把官方管理器签名证书烧进 KSU_EXPECTED_SIZE2 /
+          # KSU_EXPECTED_HASH2（内核"第二信任槽"，见 kernel/Kbuild 与
+          # kernel/manager/apk_sign.c）。未注入时内核只信任上游 KernelSU 默认槽，
+          # root 会被官方 KernelSU 管理器抢占、FinaSU 管理器显示"未安装"。
+          cd kernel_workspace
+          KSU_CERT_SIZE="$INPUT_CERT_SIZE"
+          KSU_CERT_HASH="$INPUT_CERT_HASH"
+
+          if [[ -z "$KSU_CERT_SIZE" || -z "$KSU_CERT_HASH" ]]; then
+            echo "未提供证书参数，回退到从 FinaSU 官方最新 Release APK 提取..."
+            CERT_DIR=$(mktemp -d)
+            REL_APK="$CERT_DIR/manager.apk"
+            REL_JSON=$(curl -s --fail --max-time 30 \
+              -H "Authorization: token ${GH_TOKEN}" \
+              "https://api.github.com/repos/LyraVoid/FinaSU/releases/latest" || true)
+            REL_URL=$(printf '%s' "$REL_JSON" | python3 -c \
+              "import json,sys; d=json.load(sys.stdin); print(next(a['browser_download_url'] for a in d.get('assets',[]) if a['name'].endswith('-release.apk')))" 2>/dev/null || true)
+            if [[ -z "$REL_URL" ]]; then
+              # /releases/latest 不含 prerelease；回退检索最近若干 Release
+              echo "最新 Release 无 APK 资产，回退检索最近 Release 列表..."
+              REL_LIST=$(curl -s --fail --max-time 30 \
+                -H "Authorization: token ${GH_TOKEN}" \
+                "https://api.github.com/repos/LyraVoid/FinaSU/releases?per_page=10" || true)
+              REL_URL=$(printf '%s' "$REL_LIST" | python3 -c \
+                "import json,sys; d=json.load(sys.stdin); print(next(a['browser_download_url'] for r in d if not r.get('draft') for a in r.get('assets',[]) if a['name'].endswith('-release.apk')))" 2>/dev/null || true)
+            fi
+            if [[ -z "$REL_URL" ]]; then
+              echo "::error::无法获取 FinaSU 管理器 APK：未传入证书参数，且官方 Release 中未找到 APK 资产"
+              exit 1
+            fi
+            echo "下载 FinaSU 管理器：$(basename "$REL_URL")"
+            if ! curl -sL --fail --retry 3 --max-time 300 -o "$REL_APK" "$REL_URL"; then
+              echo "::error::下载 FinaSU 管理器 APK 失败，无法提取签名证书"
+              exit 1
+            fi
+            CERT_INFO=$(python3 "$GITHUB_WORKSPACE/scripts/finasu_compat/extract_manager_cert.py" "$REL_APK" | head -n1 || true)
+            KSU_CERT_SIZE=$(printf '%s' "$CERT_INFO" | awk '{print $1}')
+            KSU_CERT_HASH=$(printf '%s' "$CERT_INFO" | awk '{print $2}')
+            rm -rf "$CERT_DIR"
+          fi
+
+          if [[ -z "$KSU_CERT_SIZE" || -z "$KSU_CERT_HASH" ]]; then
+            echo "::error::FinaSU 管理器签名证书不可用（size='$KSU_CERT_SIZE' hash='$KSU_CERT_HASH'），刷入后 FinaSU 管理器将无法被内核识别"
+            exit 1
+          fi
+          if [[ ! "$KSU_CERT_SIZE" =~ ^(0[xX])?[0-9a-fA-F]+$ ]]; then
+            echo "::error::finasu_cert_size 必须是十六进制（如 0x033b），实际为 '$KSU_CERT_SIZE'"
+            exit 1
+          fi
+          if [[ ! "$KSU_CERT_HASH" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::finasu_cert_hash 必须是 64 位十六进制 SHA-256，实际为 '$KSU_CERT_HASH'"
+            exit 1
+          fi
+          # Kbuild 以 $(shell ...) 展开这些变量，必须统一为 0x%04x 与全小写
+          CERT_SIZE_DEC=$(printf '%d' "$KSU_CERT_SIZE")
+          KSU_CERT_SIZE=$(printf '0x%04x' "$CERT_SIZE_DEC")
+          KSU_CERT_HASH=$(printf '%s' "$KSU_CERT_HASH" | tr 'A-F' 'a-f')
+          echo "管理器签名证书：size=$KSU_CERT_SIZE sha256=$KSU_CERT_HASH"
+
+          FINA_KB=./FinaSU/kernel/Kbuild
+          if [[ ! -f "$FINA_KB" ]]; then
+            echo "::error::未找到 FinaSU Kbuild：$FINA_KB"
+            exit 1
+          fi
+          # 与其它分支保持一致的版本标识：注入后内核完整版本号不再显示 @HEAD
+          if grep -qF '@$(KSU_VERSION_BRANCH)' "$FINA_KB"; then
+            sed -i 's/@\$(KSU_VERSION_BRANCH)/@cctv18/' "$FINA_KB"
+          fi
+          # 锚点：Kbuild 中唯一输出 sha256 的 ccflags 行
+          if ! grep -q '^ccflags-y += -DEXPECTED_HASH=' "$FINA_KB"; then
+            echo "::error::FinaSU Kbuild 锚点 -DEXPECTED_HASH 缺失（上游结构可能已变化）"
+            exit 1
+          fi
+          awk -v size="$KSU_CERT_SIZE" -v hash="$KSU_CERT_HASH" '
+            !injected && /^ccflags-y \+= -DEXPECTED_HASH=/ {
+              print
+              print "# injected by fastbuild_6.6.118: trust the official FinaSU manager via the second slot"
+              print "KSU_EXPECTED_SIZE2 := " size
+              print "KSU_EXPECTED_HASH2 := " hash
+              print "KSU_SECOND_SIGNATURE_RELEASE := 1"
+              injected = 1
+              next
+            }
+            { print }
+          ' "$FINA_KB" > "$FINA_KB.new" && mv "$FINA_KB.new" "$FINA_KB"
+          if ! grep -q "^KSU_EXPECTED_SIZE2 := $KSU_CERT_SIZE\$" "$FINA_KB" || \
+             ! grep -q "^KSU_EXPECTED_HASH2 := $KSU_CERT_HASH\$" "$FINA_KB" || \
+             ! grep -q '^KSU_SECOND_SIGNATURE_RELEASE := 1$' "$FINA_KB"; then
+            echo "::error::FinaSU Kbuild 第二信任槽注入失败"
+            exit 1
+          fi
+          echo "已注入第二信任槽：KSU_EXPECTED_SIZE2=$KSU_CERT_SIZE"
+
       - name: 添加 KSU & 其他配置项
         run: |
           cd kernel_workspace
@@ -381,8 +587,17 @@ jobs:
           echo "CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y" >> ./common/arch/arm64/configs/gki_defconfig
           #禁用 defconfig 检查
           sed -i 's/check_defconfig//' ./common/build.config.gki
-          #跳过将uapi标准头安装到 usr/include 目录的不必要操作，节省编译时间
-          echo "CONFIG_HEADERS_INSTALL=n" >> ./common/arch/arm64/configs/gki_defconfig
+          if [[ ${{ github.event.inputs.ksu_type }} == "finasu" ]]; then
+            # FinaSU 的 preinit runner 需要 $(objtree)/usr/include 下的目标 UAPI 头
+            # 才能编译；该目录只在 CONFIG_HEADERS_INSTALL=y 时由 prepare 目标生成，
+            # 而 gki_defconfig 本身已带 =y（上方不能再追加 =n 覆盖）。
+            # 注意：不要改用命令行 make headers_install，那走 INSTALL_HDR_PATH，
+            # 不会产出 Kbuild 探测的 $(objtree)/usr/include/linux/unistd.h。
+            echo "CONFIG_HEADERS_INSTALL=y" >> ./common/arch/arm64/configs/gki_defconfig
+          else
+            #跳过将uapi标准头安装到 usr/include 目录的不必要操作，节省编译时间
+            echo "CONFIG_HEADERS_INSTALL=n" >> ./common/arch/arm64/configs/gki_defconfig
+          fi
           # 应用 CVE_2026_43499 修复补丁
           cd common
           wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/cve-2026-43499-rtmutex-6.6.patch
@@ -678,6 +893,8 @@ jobs:
             KSU_TYPENAME="BakaSU"
           elif [[ ${{ github.event.inputs.ksu_type }} == "ksunext" ]]; then
             KSU_TYPENAME="KSUNext"
+          elif [[ ${{ github.event.inputs.ksu_type }} == "finasu" ]]; then
+            KSU_TYPENAME="FinaSU"
           elif [[ ${{ github.event.inputs.ksu_type }} == "ksu" ]]; then
             KSU_TYPENAME="KSU"
           else
@@ -723,6 +940,9 @@ jobs:
           echo "ADIOS: ${{ github.event.inputs.adios_enable }}" >> ./ak3.log
           echo "Re-Kernel: ${{ github.event.inputs.rekernel_enable }}" >> ./ak3.log
           echo "BBG: ${{ github.event.inputs.baseband_guard }}" >> ./ak3.log
+          if [[ ${{ github.event.inputs.ksu_type }} == "finasu" ]]; then
+            echo "FinaSU Cert: size2=$(grep -m1 '^KSU_EXPECTED_SIZE2 := ' ../FinaSU/kernel/Kbuild | awk '{print $4}')" >> ./ak3.log
+          fi
           zip -z ../$AK3_NAME < ./ak3.log
 
       - name: 上传 Ccache 调试日志
@@ -778,6 +998,8 @@ jobs:
             KSU_TYPENAME="BakaSU"
           elif [[ ${{ github.event.inputs.ksu_type }} == "ksunext" ]]; then
             KSU_TYPENAME="KernelSU Next"
+          elif [[ ${{ github.event.inputs.ksu_type }} == "finasu" ]]; then
+            KSU_TYPENAME="FinaSU"
           elif [[ ${{ github.event.inputs.ksu_type }} == "ksu" ]]; then
             KSU_TYPENAME="KSU"
           else
@@ -809,6 +1031,7 @@ jobs:
           - BakaSU管理器下载：[BakaSU_CI](https://github.com/cctv18/BakaSU_CI/releases)
           - SukiSU Ultra管理器下载：[SukiSU-Ultra](https://github.com/SukiSU-Ultra/SukiSU-Ultra/releases)
           - KernelSU Next管理器下载：[KernelSU-Next](https://github.com/KernelSU-Next/KernelSU-Next/releases)
+          - FinaSU管理器下载：[FinaSU](https://github.com/LyraVoid/FinaSU/releases)
           - KSU原版管理器下载：[KernelSU](https://github.com/tiann/KernelSU/releases)
           
           ### ⏫️ 更新内容：
@@ -821,7 +1044,8 @@ jobs:
           3. 若你之前已刷入SukiSU Ultra内核，且SukiSU Ultra管理器已更新至最新版本，可在SukiSU Ultra管理器中直接刷入AnyKernel刷机包并重启；
           4. 刷入无lz4kd补丁版的内核前若刷入过lz4kd补丁版的内核，为避免出错，请先关闭zram模块；
           5. 由于KernelSU上游更新了元模块功能，最新版KSU管理器（包括除KernelSU Next以外的各分支）需要配合元模块(metamodule)才能正常挂载模块。目前的元模块包括[meta overlayfs](https://github.com/KernelSU-Modules-Repo/meta-overlayfs), [mountify](https://github.com/backslashxx/mountify), [meta magicmount](https://github.com/7a72/meta-magic_mount/), [meta magicmount rs](https://github.com/Tools-cx-app/meta-magic_mount/), [hybrid mount](https://github.com/YuzakiKokuban/meta-hybrid_mount)等。若你是第一次使用KSU或刚从旧版KSU管理器升级至新版，请先安装一个元模块，这样其他涉及系统挂载的模块才能正常运行；
-          6. KernelPatch Next（即KPN）是一个独立于KSU的KPM实现，可以运行在任意KSU/面具环境中（不适用于Apatch），且不能与(Re)SukiSU内置的kpm功能共同使用，使用前请保证你的内核没有内置的kpm实现/修补。
+          6. KernelPatch Next（即KPN）是一个独立于KSU的KPM实现，可以运行在任意KSU/面具环境中（不适用于Apatch），且不能与(Re)SukiSU内置的kpm功能共同使用，使用前请保证你的内核没有内置的kpm实现/修补；
+          7. FinaSU 内核只信任内核编译期烧入签名槽的管理器：必须安装与本内核同源的 [FinaSU 官方管理器](https://github.com/LyraVoid/FinaSU/releases)，安装官方 KernelSU 管理器会抢占 root 身份导致 FinaSU 管理器显示"未安装"。FinaSU 强制使用 SUSFS Inline 后端，因此不能关闭 susfs。
           
           #### ※※※刷写内核有风险，为防止出现意外导致手机变砖，在刷入内核前请务必用[KernelFlasher](https://github.com/capntrips/KernelFlasher)等软件备份boot等关键启动分区!※※※
           EOF
