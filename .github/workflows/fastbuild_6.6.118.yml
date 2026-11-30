@@ -508,9 +508,99 @@ jobs:
               echo "::error::下载 FinaSU 管理器 APK 失败，无法提取签名证书"
               exit 1
             fi
-            CERT_INFO=$(python3 "$GITHUB_WORKSPACE/scripts/finasu_compat/extract_manager_cert.py" "$REL_APK" | head -n1 || true)
-            KSU_CERT_SIZE=$(printf '%s' "$CERT_INFO" | awk '{print $1}')
-            KSU_CERT_HASH=$(printf '%s' "$CERT_INFO" | awk '{print $2}')
+            CERT_INFO="$CERT_DIR/cert.txt"
+            # 证书提取器内联在此处（而不是引用 scripts/ 下的独立文件），
+            # 使工作流自包含：工作流与辅助脚本分开推送时不会因文件缺失而失败。
+            # 仅解析 APK Signature Scheme v2（内核 apk_sign.c 只认 v2），
+            # 无 v2 时才回退 v3；输出 "<0x%04x DER长度> <sha256小写hex>"。
+            python3 - "$REL_APK" > "$CERT_INFO" 2>/dev/null <<'PYEOF' || true
+          import hashlib
+          import struct
+          import sys
+
+          V2, V3 = 0x7109871A, 0xF05368C0
+
+
+          def u32(b, o):
+              return struct.unpack_from("<I", b, o)[0]
+
+
+          def u64(b, o):
+              return struct.unpack_from("<Q", b, o)[0]
+
+
+          def certs_of(p):
+              if len(p) < 4:
+                  return
+              end = 4 + u32(p, 0)
+              if end > len(p):
+                  return
+              q = 4
+              while q + 4 <= end:
+                  n = u32(p, q)
+                  q += 4
+                  sg = p[q:q + n]
+                  q += n
+                  if len(sg) < 4:
+                      continue
+                  sd = sg[4:4 + u32(sg, 0)]
+                  if len(sd) < 4:
+                      continue
+                  r = 4 + u32(sd, 0)
+                  if r + 4 > len(sd):
+                      continue
+                  ce = u32(sd, r)
+                  r += 4
+                  sec = sd[r:r + ce]
+                  c = 0
+                  while c + 4 <= len(sec):
+                      cn = u32(sec, c)
+                      c += 4
+                      if c + cn > len(sec):
+                          break
+                      yield sec[c:c + cn]
+                      c += cn
+
+
+          def extract(d, ids):
+              m = d.find(b"APK Sig Block 42")
+              if m < 8:
+                  return []
+              end = m + 16
+              size = u64(d, m - 8)
+              start = end - size - 8
+              if start < 0:
+                  return []
+              pairs = d[start + 8:end - 24]
+              out, off = [], 0
+              while off + 12 <= len(pairs):
+                  plen = u64(pairs, off)
+                  off += 8
+                  if plen < 4 or off + plen > len(pairs):
+                      break
+                  if u32(pairs, off) in ids:
+                      out.extend(certs_of(pairs[off + 4:off + plen]))
+                  off += plen
+              return out
+
+
+          data = open(sys.argv[1], "rb").read()
+          found = extract(data, (V2,)) or extract(data, (V3,))
+          seen, rc = set(), 1
+          for der in found:
+              h = hashlib.sha256(der).hexdigest()
+              if h in seen:
+                  continue
+              seen.add(h)
+              print("0x%04x %s" % (len(der), h))
+              rc = 0
+          sys.exit(rc)
+          PYEOF
+            KSU_CERT_SIZE=$(awk 'NR==1 && NF>=2 {print $1}' "$CERT_INFO" 2>/dev/null || true)
+            KSU_CERT_HASH=$(awk 'NR==1 && NF>=2 {print $2}' "$CERT_INFO" 2>/dev/null || true)
+            if [[ -z "$KSU_CERT_SIZE" || -z "$KSU_CERT_HASH" ]]; then
+              echo "::warning::未能从 $(basename "$REL_URL") 提取签名证书（文件大小 $(stat -c%s "$REL_APK" 2>/dev/null || echo 0) 字节）"
+            fi
             rm -rf "$CERT_DIR"
           fi
 
