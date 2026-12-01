@@ -314,7 +314,13 @@ jobs:
               echo "使用指定的 FinaSU 版本：$FINASU_REF"
             fi
             git clone --filter=blob:none https://github.com/LyraVoid/FinaSU.git FinaSU
-            git -C FinaSU checkout "$FINASU_REF"
+            # 指定分支/标签/提交时，浅层部分克隆里可能还没有该 ref，先补取再切换
+            if ! git -C FinaSU checkout --detach "$FINASU_REF" 2>/dev/null; then
+              echo "本地无 $FINASU_REF，正在从上游补取..."
+              git -C FinaSU fetch --filter=blob:none origin \
+                "+refs/heads/*:refs/remotes/origin/*" "+refs/tags/*:refs/tags/*" || true
+              git -C FinaSU checkout --detach "$FINASU_REF"
+            fi
             FINASU_SHA=$(git -C FinaSU rev-parse HEAD)
             FINASU_COMMITS=$(git -C FinaSU rev-list --count HEAD)
             echo "FinaSU 提交：$FINASU_SHA（提交数 $FINASU_COMMITS）"
@@ -326,6 +332,17 @@ jobs:
               echo "::error::FinaSU in-tree 接线失败（drivers/kernelsu 软链或 Makefile/Kconfig 未更新）"
               exit 1
             fi
+            # FinaSU 的 UAPI 头放在仓库根 uapi/，而驱动源码按 "uapi/xxx.h" 引用
+            # （extension/susfs.c 与 manager/apk_sign.c）。Kbuild 只把
+            # -I$(KSU_KERNEL_DIR) 指向仓库的 kernel/ 目录，setup.sh 也只软链了
+            # kernel/，因此不补这一层软链会直接编译失败：
+            #   fatal error: 'uapi/app_profile.h' file not found
+            if [[ -d FinaSU/uapi && ! -e FinaSU/kernel/uapi ]]; then
+              ln -s ../uapi FinaSU/kernel/uapi
+              echo "已补齐 UAPI 头软链：FinaSU/uapi -> FinaSU/kernel/uapi"
+            elif [[ ! -d FinaSU/uapi && ! -e FinaSU/kernel/uapi ]]; then
+              echo "::warning::FinaSU 既无仓库根 uapi/ 也无 kernel/uapi/（上游布局可能已变化）"
+            fi
             # FinaSU 的 SUSFS Inline 后端要求内核侧 50 号补丁提供
             # ksu_handle_* 直接入口，否则 Kbuild 的 check_susfs_inline.sh
             # 会 $(error) 终止编译。此处前置确认所选提交带该后端。
@@ -333,6 +350,14 @@ jobs:
               echo "::error::所选 FinaSU 提交缺少 KSU_HOOK_SUSFS_INLINE（上游结构可能已变化）"
               exit 1
             fi
+            if [[ ! -f FinaSU/kernel/tools/check_susfs_inline.sh ]]; then
+              echo "::error::所选 FinaSU 提交缺少 kernel/tools/check_susfs_inline.sh（Inline 后端无法自校验）"
+              exit 1
+            fi
+            # FinaSU Kbuild 对内置模式有硬性 $(error) 校验，缺了会在编译期
+            # 以晦涩的报错中断。厂商 defconfig 目前虽已带 =y，仍显式兜底一次
+            # （defconfig 末尾赋值生效，重复写 =y 无副作用）。
+            echo "CONFIG_KALLSYMS_ALL=y" >> ./common/arch/arm64/configs/gki_defconfig
             # FinaSU Kbuild 以 30000 + git 提交数 计算版本，与管理器 versionCode 同源
             KSU_VERSION=$(expr "$FINASU_COMMITS" + 30000)
             echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
@@ -384,15 +409,21 @@ jobs:
               echo "::error::未找到内核侧 SUSFS 补丁，FinaSU Inline 后端无法编译"
               exit 1
             fi
-            if [[ -x ./FinaSU/kernel/tools/check_susfs_inline.sh ]]; then
-              echo "正在校验 SUSFS Inline 入口点（check_susfs_inline.sh）..."
-              if ! ( cd ./common && bash ../FinaSU/kernel/tools/check_susfs_inline.sh "$PWD" ); then
-                echo "::error::SUSFS Inline 入口点校验失败：FinaSU 的 Inline 后端需要 50 号补丁提供 ksu_handle_* 直接调用点"
-                exit 1
-              fi
-            else
-              echo "::warning::未找到 check_susfs_inline.sh，跳过入口点预校验（将由 Kbuild 自行校验）"
+            # Kbuild 以 $(KSU_KERNEL_DIR)/tools/check_susfs_inline.sh 直接执行该
+            # 脚本（非 bash 调用），因此执行位缺失时补上，否则 Kbuild 会因
+            # Permission denied 判定 Inline 后端不可用。
+            SUSFS_INLINE_CHECK=./FinaSU/kernel/tools/check_susfs_inline.sh
+            if [[ ! -f "$SUSFS_INLINE_CHECK" ]]; then
+              echo "::error::未找到 check_susfs_inline.sh，FinaSU Inline 后端无法自校验"
+              exit 1
             fi
+            [[ -x "$SUSFS_INLINE_CHECK" ]] || chmod +x "$SUSFS_INLINE_CHECK"
+            echo "正在校验 SUSFS Inline 入口点（check_susfs_inline.sh）..."
+            if ! ( cd ./common && bash ../FinaSU/kernel/tools/check_susfs_inline.sh "$PWD" ); then
+              echo "::error::SUSFS Inline 入口点校验失败：FinaSU 的 Inline 后端需要 50 号补丁提供 ksu_handle_* 直接调用点"
+              exit 1
+            fi
+            echo "SUSFS Inline 入口点校验通过"
           fi
           
       - name: 应用lz4 1.10.0 & zstd 1.5.7补丁
@@ -639,7 +670,7 @@ jobs:
           awk -v size="$KSU_CERT_SIZE" -v hash="$KSU_CERT_HASH" '
             !injected && /^ccflags-y \+= -DEXPECTED_HASH=/ {
               print
-              print "# injected by fastbuild_6.6.118: trust the official FinaSU manager via the second slot"
+              print "# injected by fastbuild: trust the official FinaSU manager via the second slot"
               print "KSU_EXPECTED_SIZE2 := " size
               print "KSU_EXPECTED_HASH2 := " hash
               print "KSU_SECOND_SIGNATURE_RELEASE := 1"
