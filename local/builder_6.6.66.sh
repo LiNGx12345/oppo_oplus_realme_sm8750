@@ -3,6 +3,7 @@ set -e
 
 # ===== 获取脚本目录 =====
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$SCRIPT_DIR"
 
 # ===== 设置自定义参数 =====
@@ -15,7 +16,7 @@ read -p "是否启用susfs？(y/n，默认：y): " APPLY_SUSFS
 APPLY_SUSFS=${APPLY_SUSFS:-y}
 read -p "是否启用 KPM？(y-启用 KpatchNext独立kpm实现, n-关闭kpm，默认：n): " USE_PATCH_LINUX
 USE_PATCH_LINUX=${USE_PATCH_LINUX:-n}
-read -p "KSU分支版本(r=BakaSU, y=SukiSU Ultra, n=KernelSU Next, k=KSU, l=lkm模式(无内置KSU), 默认：r): " KSU_BRANCH
+read -p "KSU分支版本(r=BakaSU, y=SukiSU Ultra, n=KernelSU Next, f=FinaSU, k=KSU, l=lkm模式(无内置KSU), 默认：r): " KSU_BRANCH
 KSU_BRANCH=${KSU_BRANCH:-r}
 read -p "是否应用 lz4 1.10.0 & zstd 1.5.7 补丁？(y/n，默认：y): " APPLY_LZ4
 APPLY_LZ4=${APPLY_LZ4:-y}
@@ -31,6 +32,8 @@ read -p "是否启用ADIOS调度器？(y/n，默认：y): " APPLY_ADIOS
 APPLY_ADIOS=${APPLY_ADIOS:-y}
 read -p "是否启用Re-Kernel？(y/n，默认：n): " APPLY_REKERNEL
 APPLY_REKERNEL=${APPLY_REKERNEL:-n}
+read -p "是否启用 NoMount（VFS 路径重定向元模块支持）？(y/n，默认：n): " APPLY_NOMOUNT
+APPLY_NOMOUNT=${APPLY_NOMOUNT:-n}
 read -p "是否启用内核级基带保护？(y/n，默认：y): " APPLY_BBG
 APPLY_BBG=${APPLY_BBG:-y}
 
@@ -40,6 +43,8 @@ elif [[ "$KSU_BRANCH" == "r" || "$KSU_BRANCH" == "R" ]]; then
   KSU_TYPE="BakaSU"
 elif [[ "$KSU_BRANCH" == "n" || "$KSU_BRANCH" == "N" ]]; then
   KSU_TYPE="KernelSU Next"
+elif [[ "$KSU_BRANCH" == "f" || "$KSU_BRANCH" == "F" ]]; then
+  KSU_TYPE="FinaSU"
 elif [[ "$KSU_BRANCH" == "k" || "$KSU_BRANCH" == "K" ]]; then
   KSU_TYPE="KernelSU"
 else
@@ -60,6 +65,7 @@ echo "应用 BBR 等算法: $APPLY_BBR"
 echo "应用 Droidspaces 容器支持: $APPLY_DROIDSPACES"
 echo "启用ADIOS调度器: $APPLY_ADIOS"
 echo "启用Re-Kernel: $APPLY_REKERNEL"
+echo "启用NoMount: $APPLY_NOMOUNT"
 echo "启用内核级基带保护: $APPLY_BBG"
 echo "===================="
 echo
@@ -136,6 +142,11 @@ elif [[ "$KSU_BRANCH" == "k" || "$KSU_BRANCH" == "K" ]]; then
   cd ./KernelSU
   KSU_VERSION=$(expr $(curl -sI "https://api.github.com/repos/tiann/KernelSU/commits?sha=main&per_page=1" | grep -i "link:" | sed -n 's/.*page=\([0-9]*\)>; rel="last".*/\1/p') "+" 30000)
   sed -i "s/DKSU_VERSION=16/DKSU_VERSION=${KSU_VERSION}/" kernel/Kbuild
+elif [[ "$KSU_BRANCH" == "f" || "$KSU_BRANCH" == "F" ]]; then
+  echo ">>> 拉取 FinaSU 并集成（内置驱动 + 管理器签名证书注入）..."
+  bash "$REPO_ROOT/scripts/finasu_compat/integrate_finasu.sh" "$WORKDIR/kernel_workspace" "$WORKDIR/kernel_workspace/common" "$APPLY_SUSFS" "${FINASU_REF:-}"
+  KSU_VERSION=$(expr 30000 + $(git -C "$WORKDIR/kernel_workspace/KernelSU" rev-list --count HEAD 2>/dev/null || echo 16))
+  echo "KSU版本: $KSU_VERSION"
 else
   echo "已选择无内置KernelSU模式，跳过配置..."
 fi
@@ -144,15 +155,57 @@ fi
 cd "$WORKDIR/kernel_workspace"
 echo ">>> 应用 SUSFS&hook 补丁..."
 if [[ "$APPLY_SUSFS" == [yY] ]]; then
+  SUSFS_BRANCH="oki-android15-6.6"
+  SUSFS_PATCH="50_add_susfs_in_gki-android15-6.6.patch"
   echo ">>> 克隆补丁仓库..."
-  git clone --depth=1 https://github.com/cctv18/susfs4oki.git susfs4ksu -b oki-android15-6.6
-  wget https://github.com/cctv18/oppo_oplus_realme_sm8650/raw/refs/heads/main/other_patch/69_hide_stuff.patch -O ./common/69_hide_stuff.patch
-  cp ./susfs4ksu/kernel_patches/50_add_susfs_in_gki-android15-6.6.patch ./common/
+  SUSFS_PIN=""
+  if bash "$REPO_ROOT/scripts/custom_commit.sh" enabled 2>/dev/null; then
+    SUSFS_PIN="$(bash "$REPO_ROOT/scripts/custom_commit.sh" get "$SUSFS_BRANCH" || true)"
+  fi
+  if [[ -n "$SUSFS_PIN" ]]; then
+    echo ">>> 使用 config/config 固定的 SUSFS 提交: $SUSFS_PIN"
+    rm -rf susfs4ksu && mkdir -p susfs4ksu
+    git -C susfs4ksu init -q
+    git -C susfs4ksu remote add origin https://github.com/cctv18/susfs4oki.git
+    git -C susfs4ksu fetch --depth=1 origin "$SUSFS_PIN"
+    git -C susfs4ksu checkout -q FETCH_HEAD
+  else
+    git clone --depth=1 https://github.com/cctv18/susfs4oki.git susfs4ksu -b "$SUSFS_BRANCH"
+  fi
+  wget https://github.com/cctv18/oppo_oplus_realme_sm8750/raw/refs/heads/main/other_patch/69_hide_stuff.patch -O ./common/69_hide_stuff.patch
+  cp "./susfs4ksu/kernel_patches/$SUSFS_PATCH" ./common/
   cp ./susfs4ksu/kernel_patches/fs/* ./common/fs/
   cp ./susfs4ksu/kernel_patches/include/linux/* ./common/include/linux/
+
+  # 驱动侧未定义 PRIORITY_UID_FILTER 时，将内核侧 guard 上提到 CONFIG_KSU_SUSFS
+  KSU_KCONFIG=""
+  for kc in ./KernelSU/kernel/Kconfig ./KernelSU-Next/kernel/Kconfig ./common/drivers/kernelsu/Kconfig; do
+    if [ -f "$kc" ]; then KSU_KCONFIG="$kc"; break; fi
+  done
+  if [ -n "$KSU_KCONFIG" ] && grep -q '^config KSU_SUSFS_PRIORITY_UID_FILTER' "$KSU_KCONFIG"; then
+    echo ">>> 驱动已定义 KSU_SUSFS_PRIORITY_UID_FILTER，保留原 guard"
+  else
+    echo ">>> 驱动未定义 KSU_SUSFS_PRIORITY_UID_FILTER，内核侧 guard 上提到 CONFIG_KSU_SUSFS"
+    for f in "./common/$SUSFS_PATCH" ./common/fs/susfs.c ./common/include/linux/susfs.h; do
+      [ -f "$f" ] || continue
+      sed -i -E '/^[+ ]*#[[:space:]]*(ifdef|ifndef|endif).*CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER/ s/CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER/CONFIG_KSU_SUSFS/' "$f"
+    done
+  fi
+
+  # 统一走兼容应用器：上下文垫片 / hunk 重适配 / 结果校验，未修复冲突会显式失败
+  bash "$REPO_ROOT/scripts/susfs_compat/apply_kernel_susfs_patch.sh" "$WORKDIR/kernel_workspace/common" "$WORKDIR/kernel_workspace/common/$SUSFS_PATCH"
   cd ./common
-  patch -p1 -F 3 < 50_add_susfs_in_gki-android15-6.6.patch || true
-  patch -p1 -F 3 < 69_hide_stuff.patch || true
+  patch -p1 -N -F 3 < 69_hide_stuff.patch || echo ">>> 警告: 69_hide_stuff.patch 存在未应用 hunk（不影响 SUSFS 本体）"
+  cd "$WORKDIR/kernel_workspace"
+
+  # FinaSU 优先使用 SUSFS Inline；若当前 SUSFS 补丁缺少直调入口则回退 Tracepoint 后端
+  if [[ "$KSU_BRANCH" == [fF] ]]; then
+    if ! sh ./KernelSU/kernel/tools/check_susfs_inline.sh ./common; then
+      echo ">>> 警告: 当前 SUSFS 补丁缺少 FinaSU Inline 直调入口，回退到 Tracepoint 后端"
+      sed -i '/^CONFIG_KSU_HOOK_SUSFS_INLINE=/d' ./common/arch/arm64/configs/gki_defconfig
+      echo "CONFIG_KSU_HOOK_TRACEPOINT=y" >> ./common/arch/arm64/configs/gki_defconfig
+    fi
+  fi
 else
   echo ">>> 未开启susfs，跳过susfs补丁配置..."
 fi
@@ -202,8 +255,10 @@ fi
 echo ">>> 添加 defconfig 配置项..."
 DEFCONFIG_FILE=./common/arch/arm64/configs/gki_defconfig
 
-# 写入通用 SUSFS/KSU 配置
-echo "CONFIG_KSU=y" >> "$DEFCONFIG_FILE"
+# 写入通用 SUSFS/KSU 配置（FinaSU 在集成脚本中写入，l=lkm 模式不内置 KSU）
+if [[ "$KSU_BRANCH" != [lLfF] ]]; then
+  echo "CONFIG_KSU=y" >> "$DEFCONFIG_FILE"
+fi
 if [[ "$APPLY_SUSFS" == [yY] ]]; then
   echo "CONFIG_KSU_SUSFS=y" >> "$DEFCONFIG_FILE"
   echo "CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y" >> "$DEFCONFIG_FILE"
@@ -220,6 +275,15 @@ if [[ "$APPLY_SUSFS" == [yY] ]]; then
   echo "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y" >> "$DEFCONFIG_FILE"
   echo "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y" >> "$DEFCONFIG_FILE"
   echo "CONFIG_KSU_SUSFS_SUS_MAP=y" >> "$DEFCONFIG_FILE"
+  echo "CONFIG_KSU_SUSFS_SUS_OVERLAYFS=n" >> "$DEFCONFIG_FILE"
+  echo "CONFIG_KSU_SUSFS_SUS_SU=n" >> "$DEFCONFIG_FILE"
+  KSU_KCONFIG=""
+  for kc in "$WORKDIR/kernel_workspace/KernelSU/kernel/Kconfig" "$WORKDIR/kernel_workspace/KernelSU-Next/kernel/Kconfig"; do
+    if [ -f "$kc" ]; then KSU_KCONFIG="$kc"; break; fi
+  done
+  if [ -n "$KSU_KCONFIG" ] && grep -q '^config KSU_SUSFS_PRIORITY_UID_FILTER' "$KSU_KCONFIG"; then
+    echo "CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y" >> "$DEFCONFIG_FILE"
+  fi
 else
   echo "CONFIG_KSU_SUSFS=n" >> "$DEFCONFIG_FILE"
 fi
@@ -230,7 +294,12 @@ echo "CONFIG_TMPFS_POSIX_ACL=y" >> "$DEFCONFIG_FILE"
 # 开启O2编译优化配置
 echo "CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y" >> "$DEFCONFIG_FILE"
 #跳过将uapi标准头安装到 usr/include 目录的不必要操作，节省编译时间
-echo "CONFIG_HEADERS_INSTALL=n" >> "$DEFCONFIG_FILE"
+if [[ "$KSU_BRANCH" == [fF] ]]; then
+  # FinaSU 的 preinit runner 需要 usr/include 下的 UAPI 头文件
+  echo "CONFIG_HEADERS_INSTALL=y" >> "$DEFCONFIG_FILE"
+else
+  echo "CONFIG_HEADERS_INSTALL=n" >> "$DEFCONFIG_FILE"
+fi
 
 # 应用 CVE_2026_43499 修复补丁
 cd common
@@ -276,6 +345,15 @@ if [[ "$APPLY_BETTERNET" == "y" || "$APPLY_BETTERNET" == "Y" ]]; then
   echo "CONFIG_IP_SET_LIST_SET=y" >> "$DEFCONFIG_FILE"
   echo "CONFIG_IP6_NF_NAT=y" >> "$DEFCONFIG_FILE"
   echo "CONFIG_IP6_NF_TARGET_MASQUERADE=y" >> "$DEFCONFIG_FILE"
+  # 常用 qdisc 与 TTL/Hop-Limit 目标支持
+  echo "CONFIG_NET_SCH_FQ=y" >> "$DEFCONFIG_FILE"
+  echo "CONFIG_NET_SCH_FQ_CODEL=y" >> "$DEFCONFIG_FILE"
+  echo "CONFIG_NET_SCH_CAKE=y" >> "$DEFCONFIG_FILE"
+  echo "CONFIG_NET_SCH_PIE=y" >> "$DEFCONFIG_FILE"
+  echo "CONFIG_NET_SCH_FQ_PIE=y" >> "$DEFCONFIG_FILE"
+  echo "CONFIG_IP_NF_TARGET_TTL=y" >> "$DEFCONFIG_FILE"
+  echo "CONFIG_IP6_NF_TARGET_HL=y" >> "$DEFCONFIG_FILE"
+  echo "CONFIG_IP6_NF_MATCH_HL=y" >> "$DEFCONFIG_FILE"
   #由于部分机型的vintf兼容性检测规则，在开启CONFIG_IP6_NF_NAT后开机会出现"您的设备内部出现了问题。请联系您的设备制造商了解详情。"的提示，故添加一个配置修复补丁，在编译内核时隐藏CONFIG_IP6_NF_NAT=y但不影响对应功能编译
   cd common
   wget https://github.com/cctv18/oppo_oplus_realme_sm8750/raw/refs/heads/main/other_patch/config.patch
@@ -356,6 +434,18 @@ fi
 if [[ "$APPLY_REKERNEL" == "y" || "$APPLY_REKERNEL" == "Y" ]]; then
   echo ">>> 正在启用Re-Kernel..."
   echo "CONFIG_REKERNEL=y" >> "$DEFCONFIG_FILE"
+fi
+
+# ===== 启用 NoMount =====
+if [[ "$APPLY_NOMOUNT" == "y" || "$APPLY_NOMOUNT" == "Y" ]]; then
+  echo ">>> 正在启用 NoMount 支持..."
+  echo "CONFIG_NOMOUNT=y" >> "$DEFCONFIG_FILE"
+  cd "$WORKDIR/kernel_workspace/common"
+  NOMOUNT_SETUP_URL="https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh"
+  curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors "$NOMOUNT_SETUP_URL" | bash -s -- dev
+  [ -L "fs/nomount" ] || { echo ">>> NoMount 集成失败：缺少 fs/nomount"; exit 1; }
+  grep -q 'source "fs/nomount/Kconfig"' fs/Kconfig || { echo ">>> NoMount 集成失败：fs/Kconfig 未注册"; exit 1; }
+  cd "$WORKDIR/kernel_workspace"
 fi
 
 # ===== 启用内核级基带保护 =====
@@ -441,6 +531,9 @@ if [[ "$APPLY_ADIOS" == "y" || "$APPLY_ADIOS" == "Y" ]]; then
 fi
 if [[ "$APPLY_REKERNEL" == "y" || "$APPLY_REKERNEL" == "Y" ]]; then
   ZIP_NAME="${ZIP_NAME}-rek"
+fi
+if [[ "$APPLY_NOMOUNT" == "y" || "$APPLY_NOMOUNT" == "Y" ]]; then
+  ZIP_NAME="${ZIP_NAME}-nomount"
 fi
 if [[ "$APPLY_BBG" == "y" || "$APPLY_BBG" == "Y" ]]; then
   ZIP_NAME="${ZIP_NAME}-bbg"

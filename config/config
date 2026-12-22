@@ -1,0 +1,22 @@
+# ==================== SUSFS 自定义提交配置 ====================
+# 本文件用于把 SUSFS 固定到指定 commit（参考 OnePlus_KernelSU_SUSFS 的实现）。
+#
+# 使用说明:
+#   1. 将 custom 设为 true 启用自定义提交
+#   2. 在对应配置项后填入 40 位 commit hash
+#   3. 留空或 custom=false 表示跟随对应分支最新提交
+#
+# 键名 = SUSFS 分支名（本仓库使用 cctv18/susfs4oki 的 oki-<android>-<kernel> 分支）
+# 提交来源: https://github.com/cctv18/susfs4oki/commits/oki-android15-6.6
+#
+# 用法示例:
+#   custom=true
+#   oki-android15-6.6=0123456789abcdef0123456789abcdef01234567
+# ================================================================
+
+# 是否启用自定义提交 (true/false)
+custom=false
+
+# ==================== 各 SUSFS 分支的 commit hash ====================
+# 仅当 custom=true 时生效
+oki-android15-6.6=

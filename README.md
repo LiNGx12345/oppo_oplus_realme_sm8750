@@ -23,7 +23,9 @@
 - [x] 欧加真 SM8750 通用OKI内核（基于一加13源码的 6.6.30, 一加13t源码的 6.6.56, 一加Pad2Pro源码的 6.6.57, 一加13源码的 6.6.66 及一加13源码的 6.6.89，其他同内核版本非SM8750机型可自行测试，部分机型可完全兼容）
 - [x] 欧加真 MT6991 通用OKI内核（基于一加Ace5至尊版源码的 6.6.50 官方内核源码，其他同内核版本非MT6989机型可自行测试，部分机型可完全兼容）
 - [x] 欧加真 6.6 系列内核全面移植官方风驰scx调速器，在有官方风驰内核支持的机型上可实现完整原版风驰内核调度功能
-- [x] ReSukiSU/SukiSU Ultra/KernelSU Next/原版KernelSU多版本KSU可选
+- [x] ReSukiSU/SukiSU Ultra/KernelSU Next/**FinaSU**/原版KernelSU多版本KSU可选
+- [x] FinaSU 内置驱动支持（参考 [OnePlus_KernelSU_SUSFS](https://github.com/LingLuo17/OnePlus_KernelSU_SUSFS)）：启用 SUSFS 时使用 SUSFS Inline 直调后端（当前 SUSFS 补丁不含直调入口时自动回退 Tracepoint）；自动从 FinaSU 最新 Release 管理器 APK 提取签名证书并注入内核第二信任槽；补齐 SUSFS 2.4.0 `sus_path` UID filter 命令与包变更刷新
+- [x] SUSFS 补丁兼容应用器：上下文垫片、`task_mmu.c` smaps 漂移重适配、`scripts/kallsyms.c` 缺失声明修复，并在有未修复 `.rej` 时显式失败，不再静默产出半成品内核；支持通过 [`config/config`](config/config) 把 SUSFS 固定到指定 commit
 - [x] 引入独家设计的 [ccache-ECS](https://github.com/cctv18/ccache-ECS) 缓存及大量编译流程优化，编译时间可稳定在约6min *(首次编译时会拉取公共预置ccache，从第二次开始没有大量配置改动的情况下，单次编译时间约6min；距离上一次调用两周未调用后缓存会被自动清除，此时编译会自动重建缓存)*
 - [x] 引入O2编译优化，改善内核运行性能
 - [x] ~~可选manual/kprobes/syscall钩子模式(kprobes钩子模式下支持切换至sus su模式)~~ 由于最新版KSU已更新inline hook，故旧版manual/syscall钩子已作废
@@ -34,7 +36,15 @@
 - [x] Droidspaces 容器化支持（比传统 Docker/LXC 更轻量化，便于移植的完整 Linux 环境容器实现）
 - [x] 添加了对[Mountify](https://github.com/backslashxx/mountify)模块的支持
 - [x] 加入Re:Kernel支持，与Freezer，NoActive等软件配合降低功耗
+- [x] 可选 NoMount 支持（VFS 路径重定向元模块内核侧驱动，需单独刷入配套 NoMount 模块）
+- [x] 网络增强选项补充 FQ / FQ-CoDel / CAKE / PIE / FQ-PIE qdisc 与 TTL/Hop-Limit 目标支持
 - [x] 加入内核防格基带保护(By [@showdo](https://github.com/showdo))，有效防止恶意格机脚本/程序对系统分区数据的破坏
+## 使用说明（FinaSU / SUSFS 固定提交 / NoMount）
+- GitHub Actions：在 `fastbuild_6.6.*` 工作流的 `ksu_type` 中选择 `finasu` 即可构建 FinaSU 内核；`finasu_ref` 可指定 FinaSU 的分支/标签/提交（留空跟随 `master`）。`nomount_enable` 为 NoMount 可选开关（默认关闭）。
+- 本地脚本：`local/builder_*.sh` 在 KSU 分支里输入 `f` 选择 FinaSU（可用 `FINASU_REF=v2.1.1` 之类的环境变量指定引用）。脚本会调用 [`scripts/finasu_compat/integrate_finasu.sh`](scripts/finasu_compat/integrate_finasu.sh) 完成驱动接入、管理器证书注入与 defconfig 配置。
+- FinaSU 管理器证书：默认自动从 FinaSU 最新 Release APK 提取；也可以预先设置环境变量 `FINASU_CERT_SIZE` / `FINASU_CERT_HASH`，或用 `FINASU_MANAGER_APK=/path/to/manager.apk` 指定本地 APK。使用本地 FinaSU 源码目录可设置 `FINASU_SRC=/path/to/FinaSU`。
+- SUSFS 固定提交：编辑 [`config/config`](config/config)，将 `custom=true` 并在 `oki-android15-6.6=` 后填入 40 位 commit hash；留空或 `custom=false` 跟随 `cctv18/susfs4oki` 对应分支最新提交。
+- 提示：FinaSU 与 LKM 模式（本地脚本 `l`）互斥；无内置 KSU 模式下不再写入 `CONFIG_KSU=y`。
 ## 待实现：
 - [ ] 欧加真 SM8750 通用GKI内核（移植一加f2fs源码，实现免清data刷入）
 - [ ] zram内置化，无需外置zram.ko挂载 ~~（有了新版 lz4&zstd 补丁真的还有必要吗）~~
@@ -47,6 +57,8 @@
 ## 鸣谢
 - ReSukiSU：[ReSukiSU/ReSukiSU](https://github.com/ReSukiSU/ReSukiSU)
 - SukiSU Ultra：[SukiSU-Ultra/SukiSU-Ultra](https://github.com/SukiSU-Ultra/SukiSU-Ultra)
+- FinaSU：[LyraVoid/FinaSU](https://github.com/LyraVoid/FinaSU)
+- 参考项目 OnePlus KernelSU SUSFS：[LingLuo17/OnePlus_KernelSU_SUSFS](https://github.com/LingLuo17/OnePlus_KernelSU_SUSFS)（FinaSU 集成、SUSFS/签名兼容脚本与 NoMount 等特性的参考来源）
 - susfs4ksu：[ShirkNeko/susfs4ksu](https://github.com/ShirkNeko/susfs4ksu)
 - SukiSU内核补丁：[SukiSU-Ultra/SukiSU_patch](https://github.com/SukiSU-Ultra/SukiSU_patch)
 - pershoot维护的KernelSU Next分支：[pershoot/KernelSU-Next](https://github.com/pershoot/KernelSU-Next)
@@ -60,4 +72,3 @@
 <div align="center">
   <img width="0" height="0" src="https://count.getloli.com/get/@:cctv18" />
 </div>
-
