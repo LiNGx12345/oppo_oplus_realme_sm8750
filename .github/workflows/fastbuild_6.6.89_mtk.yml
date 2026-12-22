@@ -357,7 +357,10 @@ jobs:
           bash "$GITHUB_WORKSPACE/scripts/susfs_compat/apply_kernel_susfs_patch.sh" \
             "$PWD/common" "$PWD/common/$SUSFS_PATCH"
           cd ./common
-          patch -p1 -N -F 3 < 69_hide_stuff.patch || echo "::warning::69_hide_stuff.patch 存在未应用 hunk（不影响 SUSFS 本体）"
+          if ! patch -p1 -N -F 3 < 69_hide_stuff.patch; then
+            echo "::warning::69_hide_stuff.patch 存在未应用 hunk，交由兼容脚本检查修正"
+          fi
+          python3 "$GITHUB_WORKSPACE/scripts/susfs_compat/fix_69_hide_stuff.py" "$PWD"
           cd ..
           if [[ ${{ github.event.inputs.ksu_type }} == "ksu" ]]; then
             echo "正在为原版 KernelSU (tiann/KernelSU)添加补丁..."
@@ -460,8 +463,8 @@ jobs:
           #禁用 defconfig 检查
           sed -i 's/check_defconfig//' ./common/build.config.gki
           if [[ "${{ github.event.inputs.ksu_type }}" == "finasu" ]]; then
-            # FinaSU 的 preinit runner 需要 usr/include 下的 UAPI 头文件
-            echo "CONFIG_HEADERS_INSTALL=y" >> "$DEFCONFIG"
+            # FinaSU 的 preinit runner 需要 usr/include 下的 UAPI 头文件（原始 defconfig 通常已是 y，避免重复写入触发 override 警告）
+            grep -q '^CONFIG_HEADERS_INSTALL=y$' "$DEFCONFIG" || echo "CONFIG_HEADERS_INSTALL=y" >> "$DEFCONFIG"
           else
             #跳过将uapi标准头安装到 usr/include 目录的不必要操作，节省编译时间
             echo "CONFIG_HEADERS_INSTALL=n" >> "$DEFCONFIG"
