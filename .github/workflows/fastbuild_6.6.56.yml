@@ -117,6 +117,12 @@ jobs:
       actions: write
       contents: read
     steps:
+      - name: 检出仓库脚本与配置
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: 安装环境依赖+初始化源码仓库及llvm-Clang18工具链
         run: |
           rm -rf kernel_workspace
