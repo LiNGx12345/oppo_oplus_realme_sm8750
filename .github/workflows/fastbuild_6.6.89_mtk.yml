@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       ksu_type:
-        description: 'KernelSU分支(BakaSU/SukiSU Ultra/KernelSU Next/KSU(原版)/无内置KSU,默认BakaSU)'
+        description: 'KernelSU分支(BakaSU/SukiSU Ultra/KernelSU Next/FinaSU/KSU(原版)/无内置KSU,默认BakaSU)'
         required: true
         type: choice
         default: 'bakasu'
@@ -20,6 +20,7 @@ on:
           - 'bakasu'
           - 'sukisu'
           - 'ksunext'
+          - 'finasu'
           - 'ksu'
           - 'none'
       susfs_enable:
@@ -75,6 +76,11 @@ on:
         required: true
         type: boolean
         default: 'false'
+      nomount_enable:
+        description: '是否启用NoMount支持(VFS路径重定向元模块内核侧驱动; 需单独刷入配套NoMount模块)'
+        required: true
+        type: boolean
+        default: 'false'
       baseband_guard:
         description: '是否开启内核级基带保护(阻止一切对非用户分区的写入，有效防止格机)'
         required: true
@@ -92,6 +98,11 @@ on:
         default: 'false'
       kernel_suffix:
         description: '内核后缀(留空默认,开头别加连字符,勿加空格等影响指令运行的保留字符)'
+        required: false
+        type: string
+        default: ''
+      finasu_ref:
+        description: 'FinaSU源码引用(仅ksu_type=finasu生效: 分支/标签/提交, 留空默认master)'
         required: false
         type: string
         default: ''
@@ -247,6 +258,8 @@ jobs:
 
       - name: 添加KernelSU
         id: ksu_version
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           # 进入内核工作目录
           cd kernel_workspace
@@ -275,6 +288,13 @@ jobs:
             cd ../common/drivers/kernelsu
             wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/apk_sign.patch
             patch -p2 -N -F 3 < apk_sign.patch || true
+          elif [[ ${{ github.event.inputs.ksu_type }} == "finasu" ]]; then
+            echo "正在配置 FinaSU (LyraVoid/FinaSU，内置驱动 + 管理器签名证书注入)..."
+            bash "$GITHUB_WORKSPACE/scripts/finasu_compat/integrate_finasu.sh" \
+              "$PWD" "$PWD/common" "${{ github.event.inputs.susfs_enable }}" "${{ github.event.inputs.finasu_ref }}"
+            KSU_VERSION=$(expr 30000 + $(git -C KernelSU rev-list --count HEAD 2>/dev/null || echo 16))
+            echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
+            echo "ksuver=$KSU_VERSION" >> $GITHUB_OUTPUT
           elif [[ ${{ github.event.inputs.ksu_type }} == "ksu" ]]; then
             echo "正在配置原版 KernelSU (tiann/KernelSU)..."
             curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/refs/heads/main/kernel/setup.sh" | bash -s main
@@ -288,30 +308,58 @@ jobs:
           fi
 
       - name: 应用 KernelSU & SUSFS 补丁
-        if: inputs.susfs_enable
+        if: inputs.susfs_enable && inputs.ksu_type != 'none'
         run: |
           cd kernel_workspace
-          if [[ ${{ github.event.inputs.ksu_type }} != "none" ]]; then
-            echo "正在添加susfs补丁..."
-            git clone --depth=1 https://github.com/cctv18/susfs4oki.git susfs4ksu -b oki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}
-            wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/69_hide_stuff.patch -O ./common/69_hide_stuff.patch
-            cp ./susfs4ksu/kernel_patches/50_add_susfs_in_gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch ./common/
-            cp ./susfs4ksu/kernel_patches/fs/* ./common/fs/
-            cp ./susfs4ksu/kernel_patches/include/linux/* ./common/include/linux/
-            cd ./common
-            patch -p1 -F 3 < 50_add_susfs_in_gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch || true
-            patch -p1 -N -F 3 < 69_hide_stuff.patch || true
-            cd ..
-          else
-            echo "已选择无内置KernelSU模式，跳过susfs配置..."
+          SUSFS_BRANCH="oki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}"
+          SUSFS_PATCH="50_add_susfs_in_gki-${{ env.ANDROID_VERSION }}-${{ env.KERNEL_VERSION }}.patch"
+          SUSFS_PIN=""
+          if bash "$GITHUB_WORKSPACE/scripts/custom_commit.sh" enabled 2>/dev/null; then
+            SUSFS_PIN="$(bash "$GITHUB_WORKSPACE/scripts/custom_commit.sh" get "$SUSFS_BRANCH" || true)"
           fi
+          if [[ -n "$SUSFS_PIN" ]]; then
+            echo "config/config: SUSFS 锁定到提交 $SUSFS_PIN"
+            rm -rf susfs4ksu && mkdir -p susfs4ksu
+            git -C susfs4ksu init -q
+            git -C susfs4ksu remote add origin https://github.com/cctv18/susfs4oki.git 2>/dev/null || true
+            git -C susfs4ksu fetch --depth=1 origin "$SUSFS_PIN"
+            git -C susfs4ksu checkout -q FETCH_HEAD
+          else
+            git clone --depth=1 https://github.com/cctv18/susfs4oki.git susfs4ksu -b "$SUSFS_BRANCH"
+          fi
+          wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/69_hide_stuff.patch -O ./common/69_hide_stuff.patch
+          cp ./susfs4ksu/kernel_patches/fs/* ./common/fs/
+          cp ./susfs4ksu/kernel_patches/include/linux/* ./common/include/linux/
+          cp "./susfs4ksu/kernel_patches/$SUSFS_PATCH" ./common/
+
+          # 驱动侧是否定义 PRIORITY_UID_FILTER，决定内核侧补丁的 guard 处理方式
+          KSU_KCONFIG=""
+          for kc in ./KernelSU/kernel/Kconfig ./KernelSU-Next/kernel/Kconfig ./common/drivers/kernelsu/Kconfig; do
+            if [ -f "$kc" ]; then KSU_KCONFIG="$kc"; break; fi
+          done
+          if [ -n "$KSU_KCONFIG" ] && grep -q '^config KSU_SUSFS_PRIORITY_UID_FILTER' "$KSU_KCONFIG"; then
+            echo "驱动已定义 KSU_SUSFS_PRIORITY_UID_FILTER，保留原 guard"
+          else
+            echo "驱动未定义 KSU_SUSFS_PRIORITY_UID_FILTER，将内核侧 guard 上提到 CONFIG_KSU_SUSFS"
+            for f in "./common/$SUSFS_PATCH" ./common/fs/susfs.c ./common/include/linux/susfs.h; do
+              [ -f "$f" ] || continue
+              sed -i -E '/^[+ ]*#[[:space:]]*(ifdef|ifndef|endif).*CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER/ s/CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER/CONFIG_KSU_SUSFS/' "$f"
+            done
+          fi
+
+          # 统一走兼容应用器：上下文垫片 / hunk 重适配 / 结果校验，未修复冲突会显式失败
+          bash "$GITHUB_WORKSPACE/scripts/susfs_compat/apply_kernel_susfs_patch.sh" \
+            "$PWD/common" "$PWD/common/$SUSFS_PATCH"
+          cd ./common
+          patch -p1 -N -F 3 < 69_hide_stuff.patch || echo "::warning::69_hide_stuff.patch 存在未应用 hunk（不影响 SUSFS 本体）"
+          cd ..
           if [[ ${{ github.event.inputs.ksu_type }} == "ksu" ]]; then
             echo "正在为原版 KernelSU (tiann/KernelSU)添加补丁..."
             cp ./susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch ./KernelSU/
             cd ./KernelSU
             patch -p1 -F 3 < 10_enable_susfs_for_ksu.patch || true
           fi
-          
+
       - name: 应用lz4 1.10.0 & zstd 1.5.7补丁
         if: inputs.lz4_enable
         run: |
@@ -343,7 +391,7 @@ jobs:
           patch -p1 -F 3 < lz4kd.patch || true
           
       - name: 添加SUSFS 配置项
-        if: inputs.susfs_enable
+        if: inputs.susfs_enable && inputs.ksu_type != 'none'
         run: |
           cd kernel_workspace
           echo "CONFIG_KSU_SUSFS=y" >> ./common/arch/arm64/configs/gki_defconfig
@@ -361,13 +409,35 @@ jobs:
           echo "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_KSU_SUSFS_SUS_MAP=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_KSU_SUSFS_SUS_OVERLAYFS=n" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_KSU_SUSFS_SUS_SU=n" >> ./common/arch/arm64/configs/gki_defconfig
+          KSU_KCONFIG=""
+          for kc in ./KernelSU/kernel/Kconfig ./KernelSU-Next/kernel/Kconfig ./common/drivers/kernelsu/Kconfig; do
+            if [ -f "$kc" ]; then KSU_KCONFIG="$kc"; break; fi
+          done
+          if [ -n "$KSU_KCONFIG" ] && grep -q '^config KSU_SUSFS_PRIORITY_UID_FILTER' "$KSU_KCONFIG"; then
+            echo "CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y" >> ./common/arch/arm64/configs/gki_defconfig
+          fi
           
       - name: 添加 KSU & 其他配置项
         run: |
           cd kernel_workspace
-          echo "CONFIG_KSU=y" >> ./common/arch/arm64/configs/gki_defconfig
-          if [[ "${{ github.event.inputs.susfs_enable }}" == "false" ]]; then
-            echo "CONFIG_KSU_SUSFS=n" >> ./common/arch/arm64/configs/gki_defconfig
+          DEFCONFIG=./common/arch/arm64/configs/gki_defconfig
+          if [[ "${{ github.event.inputs.ksu_type }}" == "finasu" ]]; then
+            # FinaSU 驱动集成步骤已写入 CONFIG_KSU=y / KALLSYMS_ALL / KPROBES / EXT4_FS 与 hook 后端
+            if [[ "${{ github.event.inputs.susfs_enable }}" == "true" ]]; then
+              # 优先使用 SUSFS Inline；当前 SUSFS 补丁缺少直调入口时自动回退到 Tracepoint
+              if ! sh ./KernelSU/kernel/tools/check_susfs_inline.sh ./common; then
+                echo "::warning::当前 SUSFS 内核补丁缺少 FinaSU Inline 直调入口，回退到 Tracepoint 后端"
+                sed -i '/^CONFIG_KSU_HOOK_SUSFS_INLINE=/d' "$DEFCONFIG"
+                echo "CONFIG_KSU_HOOK_TRACEPOINT=y" >> "$DEFCONFIG"
+              fi
+            fi
+          elif [[ "${{ github.event.inputs.ksu_type }}" != "none" ]]; then
+            echo "CONFIG_KSU=y" >> "$DEFCONFIG"
+            if [[ "${{ github.event.inputs.susfs_enable }}" == "false" ]]; then
+              echo "CONFIG_KSU_SUSFS=n" >> "$DEFCONFIG"
+            fi
           fi
           #添加对 Mountify (backslashxx/mountify) 模块的支持
           echo "CONFIG_TMPFS_XATTR=y" >> ./common/arch/arm64/configs/gki_defconfig
@@ -383,8 +453,13 @@ jobs:
           echo "CONFIG_CC_OPTIMIZE_FOR_PERFORMANCE=y" >> ./common/arch/arm64/configs/gki_defconfig
           #禁用 defconfig 检查
           sed -i 's/check_defconfig//' ./common/build.config.gki
-          #跳过将uapi标准头安装到 usr/include 目录的不必要操作，节省编译时间
-          echo "CONFIG_HEADERS_INSTALL=n" >> ./common/arch/arm64/configs/gki_defconfig
+          if [[ "${{ github.event.inputs.ksu_type }}" == "finasu" ]]; then
+            # FinaSU 的 preinit runner 需要 usr/include 下的 UAPI 头文件
+            echo "CONFIG_HEADERS_INSTALL=y" >> "$DEFCONFIG"
+          else
+            #跳过将uapi标准头安装到 usr/include 目录的不必要操作，节省编译时间
+            echo "CONFIG_HEADERS_INSTALL=n" >> "$DEFCONFIG"
+          fi
           # 应用 CVE_2026_43499 修复补丁
           cd common
           wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/cve-2026-43499-rtmutex-6.6.patch
@@ -419,6 +494,15 @@ jobs:
           #启用 IPv6 网络地址转换
           echo "CONFIG_IP6_NF_NAT=y" >> ./common/arch/arm64/configs/gki_defconfig
           echo "CONFIG_IP6_NF_TARGET_MASQUERADE=y" >> ./common/arch/arm64/configs/gki_defconfig
+          # 常用 qdisc 与 TTL/Hop-Limit 目标支持
+          echo "CONFIG_NET_SCH_FQ=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_NET_SCH_FQ_CODEL=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_NET_SCH_CAKE=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_NET_SCH_PIE=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_NET_SCH_FQ_PIE=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_IP_NF_TARGET_TTL=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_IP6_NF_TARGET_HL=y" >> ./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_IP6_NF_MATCH_HL=y" >> ./common/arch/arm64/configs/gki_defconfig
           #由于部分机型的vintf兼容性检测规则，在开启CONFIG_IP6_NF_NAT后开机会出现"您的设备内部出现了问题。请联系您的设备制造商了解详情。"的提示，故添加一个配置修复补丁，在编译内核时隐藏CONFIG_IP6_NF_NAT=y但不影响对应功能编译
           cd common
           wget https://github.com/$GITHUB_REPOSITORY/raw/refs/heads/$GITHUB_REF_NAME/other_patch/config.patch
@@ -527,6 +611,23 @@ jobs:
           cd kernel_workspace
           echo "CONFIG_REKERNEL=y" >> ./common/arch/arm64/configs/gki_defconfig
 
+      - name: 启用 NoMount 支持
+        if: inputs.nomount_enable
+        run: |
+          echo "正在启用 NoMount 支持(VFS 路径重定向元模块)…"
+          cd kernel_workspace
+          DEFCONFIG=./common/arch/arm64/configs/gki_defconfig
+          echo "CONFIG_NOMOUNT=y" >> "$DEFCONFIG"
+          NOMOUNT_SETUP_URL="https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh"
+          cd common
+          if ! curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors "$NOMOUNT_SETUP_URL" | bash -s -- dev; then
+            echo "::error::NoMount 集成脚本执行失败"
+            exit 1
+          fi
+          [ -L "fs/nomount" ] || { echo "::error::NoMount 集成后缺少 fs/nomount 符号链接"; exit 1; }
+          grep -q 'source "fs/nomount/Kconfig"' fs/Kconfig || { echo "::error::fs/Kconfig 未注册 NoMount"; exit 1; }
+          echo "NoMount 集成完成"
+
       - name: 启用内核级基带保护
         if: inputs.baseband_guard
         run: |
@@ -546,7 +647,7 @@ jobs:
             for f in ./common/scripts/setlocalversion; do
               sed -i "\$s|echo \"\\\$res\"|echo \"-${{ github.event.inputs.kernel_suffix }}\"|" "$f"
             done
-            sudo sed -i 's/-4k/-${{ github.event.inputs.KERNEL_SUFFIX }}/g' ./common/arch/arm64/configs/gki_defconfig
+            sudo sed -i 's/-4k/-${{ github.event.inputs.kernel_suffix }}/g' ./common/arch/arm64/configs/gki_defconfig
           else
             echo "当前内核版本后缀：${{ env.KERNEL_NAME }}"
             for f in ./common/scripts/setlocalversion; do
@@ -678,6 +779,8 @@ jobs:
             KSU_TYPENAME="BakaSU"
           elif [[ ${{ github.event.inputs.ksu_type }} == "ksunext" ]]; then
             KSU_TYPENAME="KSUNext"
+          elif [[ ${{ github.event.inputs.ksu_type }} == "finasu" ]]; then
+            KSU_TYPENAME="FinaSU"
           elif [[ ${{ github.event.inputs.ksu_type }} == "ksu" ]]; then
             KSU_TYPENAME="KSU"
           else
@@ -724,6 +827,7 @@ jobs:
           echo "Droidspaces: ${{ github.event.inputs.droidspaces_enable }}" >> ./ak3.log
           echo "ADIOS: ${{ github.event.inputs.adios_enable }}" >> ./ak3.log
           echo "Re-Kernel: ${{ github.event.inputs.rekernel_enable }}" >> ./ak3.log
+          echo "NoMount: ${{ github.event.inputs.nomount_enable }}" >> ./ak3.log
           echo "BBG: ${{ github.event.inputs.baseband_guard }}" >> ./ak3.log
           zip -z ../$AK3_NAME < ./ak3.log
 
@@ -782,6 +886,8 @@ jobs:
             KSU_TYPENAME="BakaSU"
           elif [[ ${{ github.event.inputs.ksu_type }} == "ksunext" ]]; then
             KSU_TYPENAME="KernelSU Next"
+          elif [[ ${{ github.event.inputs.ksu_type }} == "finasu" ]]; then
+            KSU_TYPENAME="FinaSU"
           elif [[ ${{ github.event.inputs.ksu_type }} == "ksu" ]]; then
             KSU_TYPENAME="KSU"
           else
@@ -809,9 +915,11 @@ jobs:
           - Droidspaces 容器支持：${{ github.event.inputs.droidspaces_enable }}
           - ADIOS IO调度器支持：${{ github.event.inputs.adios_enable }}
           - Re-Kernel支持：${{ github.event.inputs.rekernel_enable }}
+          - NoMount支持：${{ github.event.inputs.nomount_enable }}
           - 内核级基带保护支持：${{ github.event.inputs.baseband_guard }}
           - BakaSU管理器下载：[BakaSU_CI](https://github.com/cctv18/BakaSU_CI/releases)
           - SukiSU Ultra管理器下载：[SukiSU-Ultra](https://github.com/SukiSU-Ultra/SukiSU-Ultra/releases)
+          - FinaSU管理器下载：[FinaSU](https://github.com/LyraVoid/FinaSU/releases)
           - KernelSU Next管理器下载：[KernelSU-Next](https://github.com/KernelSU-Next/KernelSU-Next/releases)
           - KSU原版管理器下载：[KernelSU](https://github.com/tiann/KernelSU/releases)
           
