@@ -40,6 +40,12 @@ COMMON_RAW="${2:-}"
 ENABLE_SUSFS="${3:-n}"
 REQUESTED_REF="${4:-${FINASU_REF:-}}"
 
+# 兼容 workflow_dispatch 布尔输入（"true"/"false"）与本地脚本的 y/n 约定
+case "${ENABLE_SUSFS,,}" in
+  y|yes|true|1|on) SUSFS_ENABLED=1 ;;
+  *)               SUSFS_ENABLED=0 ;;
+esac
+
 [ -n "$KW_RAW" ] && [ -n "$COMMON_RAW" ] || { usage; exit 2; }
 [ -d "$KW_RAW" ] || { echo "::error::[FinaSU] kernel_workspace 不存在: $KW_RAW" >&2; exit 1; }
 [ -d "$COMMON_RAW" ] || { echo "::error::[FinaSU] common 目录不存在: $COMMON_RAW" >&2; exit 1; }
@@ -124,7 +130,7 @@ fi
 # ---------------------------------------------------------------------------
 # 2. 检查 Hook 后端支持
 # ---------------------------------------------------------------------------
-if [[ "$ENABLE_SUSFS" == [yY] ]]; then
+if [ "$SUSFS_ENABLED" = "1" ]; then
   grep -qE '^[[:space:]]*config KSU_HOOK_SUSFS_INLINE' "$KSU_DIR/kernel/Kconfig" || \
     die "当前 FinaSU 提交不支持 SUSFS Inline（Kconfig 无 KSU_HOOK_SUSFS_INLINE）；请更新 FinaSU 或关闭 SUSFS"
   [ -f "$KSU_DIR/kernel/tools/check_susfs_inline.sh" ] || \
@@ -290,7 +296,7 @@ grep -q '^KSU_EXPECTED_SIZE2 := ' "$KBUILD" && grep -q '^KSU_EXPECTED_HASH2 := '
 # ---------------------------------------------------------------------------
 # 5.5 SUSFS 2.4.0 sus_path UID filter 兼容（FinaSU 驱动侧缺省尚未接入）
 # ---------------------------------------------------------------------------
-if [[ "$ENABLE_SUSFS" == [yY] ]] && [ -f "$KSU_DIR/kernel/extension/susfs.c" ] && [ -f "$KSU_DIR/kernel/manager/pkg_observer.c" ]; then
+if [ "$SUSFS_ENABLED" = "1" ] && [ -f "$KSU_DIR/kernel/extension/susfs.c" ] && [ -f "$KSU_DIR/kernel/manager/pkg_observer.c" ]; then
   if grep -q 'susfs_set_sus_path_uid_filter' "$KSU_DIR/kernel/extension/susfs.c" && \
      grep -q 'susfs_parse_sus_path_app_strings' "$KSU_DIR/kernel/manager/pkg_observer.c"; then
     log "FinaSU 源码已包含 sus_path UID filter 接入，跳过兼容注入"
@@ -337,10 +343,8 @@ append_cfg_if_missing "CONFIG_KALLSYMS_ALL=y"
 append_cfg_if_missing "CONFIG_KPROBES=y"
 append_cfg_if_missing "CONFIG_EXT4_FS=y"
 append_cfg_if_missing "$HOOK_CONFIG"
-# FinaSU 的 preinit runner 需要 usr/include 下的 UAPI 头文件
-append_cfg_if_missing "CONFIG_HEADERS_INSTALL=y"
 
-log "defconfig 已写入: CONFIG_KSU=y CONFIG_KALLSYMS_ALL=y CONFIG_KPROBES=y CONFIG_EXT4_FS=y $HOOK_CONFIG CONFIG_HEADERS_INSTALL=y"
+log "defconfig 已写入: CONFIG_KSU=y CONFIG_KALLSYMS_ALL=y CONFIG_KPROBES=y CONFIG_EXT4_FS=y $HOOK_CONFIG"
 
 if [ -d "$KSU_DIR/.git" ]; then
   KSU_COMMIT="$(git -C "$KSU_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
