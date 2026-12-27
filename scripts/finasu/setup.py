@@ -48,6 +48,17 @@ VERSION_LINE = (
     "KSU_VERSION_FULL := v$(if $(KSU_VERSION_TAG),$(KSU_VERSION_TAG),unknown)"
     "-$(KSU_VERSION_SHA)@LingLuo"
 )
+FINASU_BUILD_CONFIG = {
+    "CONFIG_ARM64": "y",
+    "CONFIG_KSU": "y",
+    "CONFIG_KSU_SUSFS": "y",
+    "CONFIG_KSU_HOOK_SUSFS_INLINE": "y",
+    "CONFIG_KALLSYMS_ALL": "y",
+    "CONFIG_KPROBES": "y",
+    "CONFIG_EXT4_FS": "y",
+    "CONFIG_THREAD_INFO_IN_TASK": "y",
+    "CONFIG_HEADERS_INSTALL": "y",
+}
 
 
 class SetupError(RuntimeError):
@@ -521,6 +532,40 @@ def check_builtin(patch: Path, kernel_dir: Path) -> None:
     info(f"内置 SUSFS 符号校验通过: 补丁引用的 {len(required)} 个 KSU 符号均存在")
 
 
+def check_build_config(config: Path) -> None:
+    """Reject a final .config that would disable or break FinaSU preinit."""
+
+    text = read_utf8(config)
+    values: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        match = re.fullmatch(r"(CONFIG_[A-Za-z0-9_]+)=(.*)", line)
+        if match:
+            values[match.group(1)] = match.group(2)
+            continue
+        unset = re.fullmatch(r"# (CONFIG_[A-Za-z0-9_]+) is not set", line)
+        if unset:
+            values[unset.group(1)] = "n"
+
+    problems = [
+        f"{name}={values.get(name, '<未设置>')}，需要 {expected}"
+        for name, expected in FINASU_BUILD_CONFIG.items()
+        if values.get(name) != expected
+    ]
+    if values.get("CONFIG_KSU_HOOK_TRACEPOINT") == "y":
+        problems.append("CONFIG_KSU_HOOK_TRACEPOINT=y，与 CONFIG_KSU_HOOK_SUSFS_INLINE=y 冲突")
+    if problems:
+        raise SetupError(
+            f"最终内核配置不满足 FinaSU 构建要求 ({config}): " + "; ".join(problems) +
+            "。请确认 finasu 分支写入 HEADERS_INSTALL/KPROBES/EXT4_FS 等配置，"
+            "并在运行 make 时传入 KSU_REQUIRE_PREINIT=1"
+        )
+    info(
+        "最终构建配置校验通过: ARM64、KSU、KSU_SUSFS、SUSFS Inline、KALLSYMS_ALL、"
+        "KPROBES、EXT4_FS、THREAD_INFO_IN_TASK、HEADERS_INSTALL 均已启用"
+    )
+
+
 def install(args: argparse.Namespace) -> int:
     workspace = Path(args.workspace).resolve()
     manager_dir = Path(args.manager_dir).resolve() if args.manager_dir else workspace.parent / "manager-artifacts"
@@ -590,6 +635,10 @@ def build_parser() -> argparse.ArgumentParser:
     check_parser.add_argument("--patch", required=True)
     check_parser.add_argument("--kernel-dir", required=True)
     check_parser.set_defaults(handler=lambda args: (check_builtin(Path(args.patch), Path(args.kernel_dir)), 0)[1])
+
+    config_parser = commands.add_parser("check-build-config", help="校验生成后的 .config 是否满足 FinaSU preinit 与 Inline 构建要求")
+    config_parser.add_argument("--config", required=True, help="make gki_defconfig 生成的 out/.config")
+    config_parser.set_defaults(handler=lambda args: (check_build_config(Path(args.config)), 0)[1])
     return parser
 
 
