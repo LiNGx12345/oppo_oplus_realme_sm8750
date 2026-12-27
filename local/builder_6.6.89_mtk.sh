@@ -15,7 +15,7 @@ read -p "是否启用susfs？(y/n，默认：y): " APPLY_SUSFS
 APPLY_SUSFS=${APPLY_SUSFS:-y}
 read -p "是否启用 KPM？(y-启用 KpatchNext独立kpm实现, n-关闭kpm，默认：n): " USE_PATCH_LINUX
 USE_PATCH_LINUX=${USE_PATCH_LINUX:-n}
-read -p "KSU分支版本(r=BakaSU, y=SukiSU Ultra, n=KernelSU Next, k=KSU, l=lkm模式(无内置KSU), 默认：r): " KSU_BRANCH
+read -p "KSU分支版本(r=BakaSU, y=SukiSU Ultra, n=KernelSU Next, k=KSU, f=FinaSU(内置SUSFS,需同时启用susfs), l=lkm模式(无内置KSU), 默认：r): " KSU_BRANCH
 KSU_BRANCH=${KSU_BRANCH:-r}
 read -p "是否应用 lz4 1.10.0 & zstd 1.5.7 补丁？(y/n，默认：y): " APPLY_LZ4
 APPLY_LZ4=${APPLY_LZ4:-y}
@@ -42,6 +42,8 @@ elif [[ "$KSU_BRANCH" == "n" || "$KSU_BRANCH" == "N" ]]; then
   KSU_TYPE="KernelSU Next"
 elif [[ "$KSU_BRANCH" == "k" || "$KSU_BRANCH" == "K" ]]; then
   KSU_TYPE="KernelSU"
+elif [[ "$KSU_BRANCH" == "f" || "$KSU_BRANCH" == "F" ]]; then
+  KSU_TYPE="FinaSU"
 else
   KSU_TYPE="no KSU"
 fi
@@ -136,6 +138,18 @@ elif [[ "$KSU_BRANCH" == "k" || "$KSU_BRANCH" == "K" ]]; then
   cd ./KernelSU
   KSU_VERSION=$(expr $(curl -sI "https://api.github.com/repos/tiann/KernelSU/commits?sha=main&per_page=1" | grep -i "link:" | sed -n 's/.*page=\([0-9]*\)>; rel="last".*/\1/p') "+" 30000)
   sed -i "s/DKSU_VERSION=16/DKSU_VERSION=${KSU_VERSION}/" kernel/Kbuild
+elif [[ "$KSU_BRANCH" == "f" || "$KSU_BRANCH" == "F" ]]; then
+  echo ">>> 拉取 FinaSU 并配置内置 SUSFS Inline..."
+  if [[ "$APPLY_SUSFS" != [yY] ]]; then
+    echo ">>> FinaSU 使用内置 SUSFS Inline，请将“是否启用susfs”设为 y！"
+    exit 1
+  fi
+  FINASU_SETUP="$SCRIPT_DIR/../scripts/finasu/setup.py"
+  if [ ! -f "$FINASU_SETUP" ]; then
+    echo ">>> 未找到 $FINASU_SETUP，请在完整的仓库目录中运行本地编译脚本！"
+    exit 1
+  fi
+  python3 "$FINASU_SETUP" install --workspace "$PWD" --manager-dir "$PWD/.finasu-artifacts"
 else
   echo "已选择无内置KernelSU模式，跳过配置..."
 fi
@@ -146,6 +160,9 @@ echo ">>> 应用 SUSFS&hook 补丁..."
 if [[ "$APPLY_SUSFS" == [yY] ]]; then
   echo ">>> 克隆补丁仓库..."
   git clone --depth=1 https://github.com/cctv18/susfs4oki.git susfs4ksu -b oki-android15-6.6
+  if [[ "$KSU_BRANCH" == [fF] ]]; then
+    python3 "$SCRIPT_DIR/../scripts/finasu/setup.py" check-builtin --patch ./susfs4ksu/kernel_patches/50_add_susfs_in_gki-android15-6.6.patch --kernel-dir ./KernelSU/kernel
+  fi
   wget https://github.com/cctv18/oppo_oplus_realme_sm8650/raw/refs/heads/main/other_patch/69_hide_stuff.patch -O ./common/69_hide_stuff.patch
   cp ./susfs4ksu/kernel_patches/50_add_susfs_in_gki-android15-6.6.patch ./common/
   cp ./susfs4ksu/kernel_patches/fs/* ./common/fs/
@@ -163,6 +180,9 @@ if [[ "$KSU_BRANCH" == [kK] && "$APPLY_SUSFS" == [yY] ]]; then
   patch -p1 -F 3 < 10_enable_susfs_for_ksu.patch || true
 fi
 cd "$WORKDIR/kernel_workspace"
+if [[ "$KSU_BRANCH" == [fF] && "$APPLY_SUSFS" == [yY] ]]; then
+  python3 "$SCRIPT_DIR/../scripts/finasu/setup.py" link-uid-filter --workspace "$PWD"
+fi
 
 # ===== 应用 LZ4 & ZSTD 补丁 =====
 if [[ "$APPLY_LZ4" == "y" || "$APPLY_LZ4" == "Y" ]]; then
@@ -206,6 +226,10 @@ DEFCONFIG_FILE=./common/arch/arm64/configs/gki_defconfig
 
 # 写入通用 SUSFS/KSU 配置
 echo "CONFIG_KSU=y" >> "$DEFCONFIG_FILE"
+if [[ "$KSU_BRANCH" == [fF] ]]; then
+  echo "CONFIG_KALLSYMS_ALL=y" >> "$DEFCONFIG_FILE"
+  echo "CONFIG_KSU_HOOK_SUSFS_INLINE=y" >> "$DEFCONFIG_FILE"
+fi
 if [[ "$APPLY_SUSFS" == [yY] ]]; then
   echo "CONFIG_KSU_SUSFS=y" >> "$DEFCONFIG_FILE"
   echo "CONFIG_KSU_SUSFS_HAS_MAGIC_MOUNT=y" >> "$DEFCONFIG_FILE"
@@ -222,6 +246,9 @@ if [[ "$APPLY_SUSFS" == [yY] ]]; then
   echo "CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y" >> "$DEFCONFIG_FILE"
   echo "CONFIG_KSU_SUSFS_OPEN_REDIRECT=y" >> "$DEFCONFIG_FILE"
   echo "CONFIG_KSU_SUSFS_SUS_MAP=y" >> "$DEFCONFIG_FILE"
+  if [[ "$KSU_BRANCH" == [fF] && -f ".finasu_uid_filter_enabled" ]]; then
+    cat ".finasu_uid_filter_enabled" >> "$DEFCONFIG_FILE"
+  fi
 else
   echo "CONFIG_KSU_SUSFS=n" >> "$DEFCONFIG_FILE"
 fi
